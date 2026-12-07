@@ -4,6 +4,7 @@ import test from "node:test";
 import openKodoExtension, {
 	createOpenKodoProvider,
 	fetchOpenKodoModels,
+	resolveInitialCredential,
 } from "../src/index.ts";
 
 const KEY = "ok_live_test_secret";
@@ -307,7 +308,7 @@ test("extension performs initial discovery and registers a native OpenKodo provi
 	const { fetchImplementation } = catalogFetch();
 	await openKodoExtension(
 		{ registerProvider: (provider) => { registered = provider; } },
-		{ fetch: fetchImplementation },
+		{ fetch: fetchImplementation, readStoredCredential: () => undefined },
 	);
 	assert.equal(registered.id, "openkodo");
 	assert.equal(registered.name, "OpenKodo");
@@ -315,6 +316,119 @@ test("extension performs initial discovery and registers a native OpenKodo provi
 	assert.equal(registered.getModels()[0].id, MODEL_ID);
 	assert.equal(typeof registered.refreshModels, "function");
 	assert.equal(typeof registered.streamSimple, "function");
+});
+
+test("initial credential follows stored-first priority and ignores blank values", () => {
+	const stored = { type: "api_key", key: "stored-key" };
+	assert.equal(resolveInitialCredential({ OPENKODO_API_KEY: "env-key" }, stored), stored);
+	assert.deepEqual(
+		resolveInitialCredential({ OPENKODO_API_KEY: "env-key" }, { type: "api_key", key: "   " }),
+		{ type: "api_key", key: "env-key" },
+	);
+	const oauth = { type: "oauth", access: "oauth-access", refresh: "oauth-refresh", expires: 1 };
+	assert.equal(resolveInitialCredential({}, oauth), oauth);
+	assert.deepEqual(resolveInitialCredential({ OPENKODO_API_KEY: "primary", OPENKODO_KEY: "fallback" }), {
+		type: "api_key",
+		key: "primary",
+	});
+	assert.deepEqual(resolveInitialCredential({ OPENKODO_KEY: "fallback" }), { type: "api_key", key: "fallback" });
+	assert.equal(resolveInitialCredential({ OPENKODO_API_KEY: " ", OPENKODO_KEY: "" }), undefined);
+});
+
+test("initial discovery authenticates with the credential Pi stored", async () => {
+	const account = {
+		data: [{
+			id: "account-only",
+			supported_parameters: ["tools"],
+			architecture: { output_modalities: ["text"] },
+		}],
+	};
+	const publicResult = {
+		models: [
+			{ code: "account-only", kind: "chat", capabilities: ["tools"], context_window: 111_111 },
+			{ code: "switched-off", kind: "chat", capabilities: ["tools"] },
+		],
+	};
+	const calls = [];
+	const fetchImplementation = async (url, init) => {
+		calls.push({ url: String(url), init });
+		return jsonResponse(String(url) === ACCOUNT_URL ? account : publicResult);
+	};
+	let registered;
+	let requestedProvider;
+	await openKodoExtension(
+		{ registerProvider: (provider) => { registered = provider; } },
+		{
+			fetch: fetchImplementation,
+			readStoredCredential: (providerId) => {
+				requestedProvider = providerId;
+				return { type: "api_key", key: KEY };
+			},
+		},
+	);
+
+	assert.equal(requestedProvider, "openkodo");
+	assert.deepEqual(registered.getModels().map((model) => model.id), ["account-only"]);
+	assert.equal(
+		calls.find((call) => call.url === ACCOUNT_URL).init.headers.Authorization,
+		`Bearer ${KEY}`,
+	);
+});
+
+test("initial discovery falls back to environment credentials without a stored one", async () => {
+	const previous = {
+		OPENKODO_API_KEY: process.env.OPENKODO_API_KEY,
+		OPENKODO_KEY: process.env.OPENKODO_KEY,
+	};
+	process.env.OPENKODO_API_KEY = "env-only-key";
+	delete process.env.OPENKODO_KEY;
+	try {
+		const calls = [];
+		const fetchImplementation = async (url, init) => {
+			calls.push({ url: String(url), init });
+			return jsonResponse(accountCatalog());
+		};
+		await openKodoExtension(
+			{ registerProvider: () => {} },
+			{ fetch: fetchImplementation, readStoredCredential: () => undefined },
+		);
+		assert.equal(
+			calls.find((call) => call.url === ACCOUNT_URL).init.headers.Authorization,
+			"Bearer env-only-key",
+		);
+	} finally {
+		for (const [name, value] of Object.entries(previous)) {
+			if (value === undefined) delete process.env[name];
+			else process.env[name] = value;
+		}
+	}
+});
+
+test("a failing credential store never blocks provider registration", async () => {
+	const previous = {
+		OPENKODO_API_KEY: process.env.OPENKODO_API_KEY,
+		OPENKODO_KEY: process.env.OPENKODO_KEY,
+	};
+	delete process.env.OPENKODO_API_KEY;
+	delete process.env.OPENKODO_KEY;
+	try {
+		let registered;
+		const { fetchImplementation } = catalogFetch();
+		await openKodoExtension(
+			{ registerProvider: (provider) => { registered = provider; } },
+			{
+				fetch: fetchImplementation,
+				readStoredCredential: () => { throw new Error("auth store unavailable"); },
+			},
+		);
+		assert.equal(registered.id, "openkodo");
+		assert.equal(registered.getModels()[0].id, MODEL_ID);
+	} finally {
+		for (const [name, value] of Object.entries(previous)) {
+			if (value === undefined) delete process.env[name];
+			else process.env[name] = value;
+		}
+	}
 });
 
 test("built-in streaming sends OpenKodo-compatible thinking and parses text usage", async () => {

@@ -193,6 +193,31 @@ function toPiModel(
 	};
 }
 
+const CREDENTIAL_ENVIRONMENT_NAMES = ["OPENKODO_API_KEY", "OPENKODO_KEY"] as const;
+
+function credentialSecret(credential: Credential): string | undefined {
+	const secret = credential.type === "oauth" ? credential.access : credential.key;
+	return typeof secret === "string" && secret.trim() ? secret : undefined;
+}
+
+/**
+ * Resolve the credential for load-time catalog discovery with the same priority Pi
+ * applies to requests: a stored credential first, then the documented environment
+ * variables. Without a credential the discovery can only read the public catalog,
+ * which also lists models the account has switched off.
+ */
+export function resolveInitialCredential(
+	environment: Readonly<Record<string, string | undefined>>,
+	stored?: Credential,
+): Credential | undefined {
+	if (stored && credentialSecret(stored)) return stored;
+	for (const name of CREDENTIAL_ENVIRONMENT_NAMES) {
+		const key = environment[name]?.trim();
+		if (key) return { type: "api_key", key };
+	}
+	return undefined;
+}
+
 function requestSignal(signal: AbortSignal, timeoutMs: number): AbortSignal {
 	return AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]);
 }
