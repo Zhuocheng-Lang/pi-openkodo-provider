@@ -1,6 +1,6 @@
 {
   "name": "pi-openkodo-provider",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "description": "OpenKodo provider extension for Pi with live model discovery",
   "repository": {
     "type": "git",
@@ -27,6 +27,7 @@
   },
   "files": [
     "src",
+    "docs",
     "README.md",
     "CHANGELOG.md",
     "LICENSE"

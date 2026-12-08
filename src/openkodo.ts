@@ -6,6 +6,16 @@ export const OPENKODO_REQUEST_TIMEOUT_MS = 15_000;
 
 export type FetchImplementation = typeof globalThis.fetch;
 
+/**
+ * A catalog model with its upstream vendor attached. The vendor comes from the public
+ * catalog only; it survives into the persisted catalog so protocol routing still works
+ * after an offline start.
+ */
+export interface OpenKodoCatalogModel extends Model<"openai-completions"> {
+	/** Lower-case vendor slug from the public catalog, such as `openai`. Absent when unknown. */
+	openKodoVendor?: string;
+}
+
 export interface OpenKodoModelDescriptor {
 	id?: unknown;
 	code?: unknown;
@@ -50,6 +60,17 @@ export interface FetchOpenKodoModelsOptions {
 
 function normalizeBaseUrl(baseUrl: string | undefined): string {
 	return (baseUrl?.trim() || OPENKODO_BASE_URL).replace(/\/+$/, "");
+}
+
+/**
+ * Upstream vendor of a catalog entry. Only the public catalog reports `provider`; the
+ * account catalog reports `owned_by`, which names OpenKodo itself and never an upstream
+ * vendor, so it is ignored. Model IDs and names are never used to infer a vendor.
+ */
+function upstreamVendor(descriptor: OpenKodoModelDescriptor | undefined): string | undefined {
+	if (typeof descriptor?.provider !== "string") return undefined;
+	const vendor = descriptor.provider.trim().toLowerCase();
+	return vendor && vendor !== OPENKODO_PROVIDER_ID ? vendor : undefined;
 }
 
 function modelId(model: OpenKodoModelDescriptor): string | undefined {
@@ -130,7 +151,7 @@ function isChatModel(model: OpenKodoModelDescriptor): boolean {
 function toPiModel(
 	descriptor: OpenKodoModelDescriptor,
 	baseUrl: string,
-): Model<"openai-completions"> | undefined {
+): OpenKodoCatalogModel | undefined {
 	const id = modelId(descriptor);
 	if (!id || !isChatModel(descriptor)) return undefined;
 
@@ -146,6 +167,7 @@ function toPiModel(
 	const cacheRead = micros(descriptor.offpeak_cached_input_price_micros_per_mtok)
 		|| micros(descriptor.cached_input_price_micros_per_mtok);
 	const cacheWrite = micros(descriptor.cache_write_price_micros_per_mtok);
+	const vendor = upstreamVendor(descriptor);
 	const highRateThreshold = positiveNumber(descriptor.high_rate_threshold_tokens);
 	const tiers = highRateThreshold
 		? [{
@@ -181,6 +203,7 @@ function toPiModel(
 			descriptor.limit?.output,
 			descriptor.max_output,
 		) ?? 16_384,
+		...(vendor ? { openKodoVendor: vendor } : {}),
 		compat: {
 			supportsDeveloperRole: false,
 			supportsReasoningEffort: supportedParameters.length > 0
@@ -265,7 +288,7 @@ async function fetchModelList(
 
 export async function fetchOpenKodoModels(
 	options: FetchOpenKodoModelsOptions,
-): Promise<Model<"openai-completions">[]> {
+): Promise<OpenKodoCatalogModel[]> {
 	const fetchImplementation = options.fetch ?? globalThis.fetch;
 	const timeoutMs = options.timeoutMs ?? OPENKODO_REQUEST_TIMEOUT_MS;
 	const baseUrl = normalizeBaseUrl(options.baseUrl);
@@ -295,6 +318,8 @@ export async function fetchOpenKodoModels(
 		const merged: OpenKodoModelDescriptor = {
 			...publicDescriptor,
 			...descriptor,
+			// Only the public catalog names the upstream vendor, so it outranks the account entry.
+			provider: publicDescriptor?.provider ?? descriptor.provider,
 			architecture: descriptor.architecture ?? publicDescriptor?.architecture,
 			reasoning: descriptor.reasoning ?? publicDescriptor?.reasoning,
 			reasoning_efforts: descriptor.reasoning_efforts ?? publicDescriptor?.reasoning_efforts,

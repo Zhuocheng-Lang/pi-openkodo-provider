@@ -2,9 +2,11 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import openKodoExtension, {
+	apiForVendor,
 	createOpenKodoProvider,
 	fetchOpenKodoModels,
 	resolveInitialCredential,
+	resolveOpenKodoApi,
 } from "../src/index.ts";
 
 const KEY = "ok_live_test_secret";
@@ -73,6 +75,45 @@ function catalogFetch(account = accountCatalog(), publicResult = publicCatalog()
 		return jsonResponse(result);
 	};
 	return { calls, fetchImplementation };
+}
+
+const VENDORED_IDS = ["claude-x", "gpt-x", "deepseek-x", "glm-x"];
+
+function vendoredCatalogs() {
+	return {
+		account: {
+			data: VENDORED_IDS.map((id) => ({
+				id,
+				name: id,
+				architecture: { output_modalities: ["text"] },
+				supported_parameters: ["tools", "reasoning_effort"],
+				reasoning_efforts: ["low", "high"],
+			})),
+		},
+		public: {
+			models: [
+				{ code: "claude-x", kind: "chat", provider: "anthropic" },
+				{ code: "gpt-x", kind: "chat", provider: "OpenAI" },
+				{ code: "deepseek-x", kind: "chat", provider: "deepseek" },
+				{ code: "glm-x", kind: "chat", provider: "other" },
+			],
+		},
+	};
+}
+
+async function vendoredProvider(options = {}) {
+	const { account, public: publicResult } = vendoredCatalogs();
+	const { fetchImplementation } = catalogFetch(account, publicResult);
+	const provider = createOpenKodoProvider({ fetch: fetchImplementation, ...options });
+	let persisted;
+	await provider.refreshModels(refreshContext({
+		publish: async (publication) => {
+			persisted = publication.persist;
+			publication.update?.();
+			return true;
+		},
+	}));
+	return { provider, persisted };
 }
 
 function refreshContext(fetchOverrides = {}) {
@@ -476,6 +517,224 @@ test("built-in streaming sends OpenKodo-compatible thinking and parses text usag
 	assert.equal(finalMessage.usage.cacheRead, 4);
 	assert.equal(finalMessage.usage.output, 2);
 	assert.equal(finalMessage.usage.totalTokens, 12);
+});
+
+for (const [api, path, inputField, maxField] of [
+	["openai-responses", "/v1/responses", "input", "max_output_tokens"],
+	["anthropic-messages", "/v1/messages", "messages", "max_tokens"],
+]) {
+	test(`${api} uses its native endpoint and shares the offline catalog`, async () => {
+		const { fetchImplementation } = catalogFetch();
+		const provider = createOpenKodoProvider({ api, fetch: fetchImplementation });
+		let stored;
+		await provider.refreshModels(refreshContext({ publish: async (publication) => {
+			stored = publication.persist;
+			publication.update();
+			return true;
+		} }));
+		assert.equal(stored.models[0].api, "openai-completions");
+		const offline = createOpenKodoProvider({ api });
+		await offline.refreshModels(refreshContext({ stored, allowNetwork: false }));
+		const [model] = offline.getModels();
+		assert.deepEqual(model, provider.getModels()[0]);
+		assert.equal(model.id, MODEL_ID);
+		assert.equal(model.api, api);
+		assert.equal(model.thinkingLevelMap, undefined);
+		let request;
+		const result = await offline.streamSimple(model, {
+			messages: [{ role: "user", content: "Say hello", timestamp: 1 }],
+		}, {
+			apiKey: KEY,
+			maxTokens: 128,
+			fetch: async (url, init) => {
+				request = { url: String(url), headers: new Headers(init.headers), body: JSON.parse(init.body) };
+				return jsonResponse({ error: { message: "mock unavailable" } }, 400);
+			},
+		}).result();
+		const url = new URL(request.url);
+		assert.equal(url.origin, "https://api.openkodo.dev");
+		assert.equal(url.pathname, path);
+		assert.equal(request.body.model, MODEL_ID);
+		assert.equal(request.body[maxField], 128);
+		assert.equal(request.body.stream, true);
+		assert.ok(Array.isArray(request.body[inputField]));
+		assert.ok(request.headers.get("authorization") === `Bearer ${KEY}` || request.headers.get("x-api-key") === KEY);
+		assert.equal(result.stopReason, "error");
+	});
+}
+
+test("protocol selection defaults to auto and accepts explicit protocols in any case", () => {
+	assert.equal(resolveOpenKodoApi(undefined), "auto");
+	assert.equal(resolveOpenKodoApi("   "), "auto");
+	assert.equal(resolveOpenKodoApi("auto"), "auto");
+	assert.equal(resolveOpenKodoApi("openai-responses"), "openai-responses");
+	assert.equal(resolveOpenKodoApi(" Anthropic-Messages "), "anthropic-messages");
+	assert.equal(resolveOpenKodoApi("openai-completions"), "openai-completions");
+	assert.throws(() => resolveOpenKodoApi("openai"), /openai-completions, openai-responses, anthropic-messages, auto/);
+});
+
+test("vendor routing maps only verified vendors and keeps Chat Completions otherwise", () => {
+	assert.equal(apiForVendor("openai"), "openai-responses");
+	assert.equal(apiForVendor(" OpenAI "), "openai-responses");
+	assert.equal(apiForVendor("anthropic"), "anthropic-messages");
+	assert.equal(apiForVendor("deepseek"), "openai-completions");
+	assert.equal(apiForVendor("glm"), "openai-completions");
+	assert.equal(apiForVendor("other"), "openai-completions");
+	assert.equal(apiForVendor("openkodo"), "openai-completions");
+	assert.equal(apiForVendor(""), "openai-completions");
+	assert.equal(apiForVendor(undefined), "openai-completions");
+});
+
+test("catalog vendor comes from the public catalog only", async () => {
+	const account = {
+		data: [
+			{ id: "claude-x", owned_by: "openkodo", provider: "openkodo", architecture: { output_modalities: ["text"] } },
+			{ id: "account-only", owned_by: "openkodo", architecture: { output_modalities: ["text"] } },
+		],
+	};
+	const publicResult = {
+		models: [
+			{ code: "claude-x", kind: "chat", provider: " Anthropic " },
+			{ code: "account-only", kind: "chat" },
+		],
+	};
+	const { fetchImplementation } = catalogFetch(account, publicResult);
+	const models = await fetchOpenKodoModels({
+		credential: { type: "api_key", key: KEY },
+		signal: new AbortController().signal,
+		fetch: fetchImplementation,
+	});
+	assert.equal(models[0].openKodoVendor, "anthropic");
+	assert.equal(models[1].openKodoVendor, undefined);
+});
+
+test("default routing follows each model's catalog vendor", async () => {
+	const { provider } = await vendoredProvider();
+	const byId = new Map(provider.getModels().map((model) => [model.id, model]));
+
+	assert.deepEqual(provider.getModels().map((model) => model.id), VENDORED_IDS);
+	assert.equal(byId.get("claude-x").api, "anthropic-messages");
+	assert.equal(byId.get("claude-x").baseUrl, "https://api.openkodo.dev");
+	assert.equal(byId.get("claude-x").compat, undefined);
+	assert.equal(byId.get("claude-x").thinkingLevelMap, undefined);
+	assert.equal(byId.get("gpt-x").api, "openai-responses");
+	assert.equal(byId.get("gpt-x").baseUrl, "https://api.openkodo.dev/v1");
+	assert.equal(byId.get("gpt-x").compat.supportsDeveloperRole, false);
+	assert.equal(byId.get("gpt-x").thinkingLevelMap, undefined);
+	assert.equal(byId.get("deepseek-x").api, "openai-completions");
+	assert.equal(byId.get("deepseek-x").baseUrl, "https://api.openkodo.dev/v1");
+	assert.equal(byId.get("deepseek-x").compat.maxTokensField, "max_tokens");
+	assert.equal(byId.get("glm-x").api, "openai-completions");
+});
+
+test("an explicit protocol overrides vendor routing for every model", async () => {
+	for (const api of ["openai-completions", "openai-responses", "anthropic-messages"]) {
+		const { provider } = await vendoredProvider({ api });
+		const models = provider.getModels();
+		assert.deepEqual(models.map((model) => model.api), VENDORED_IDS.map(() => api), api);
+		const expectedBaseUrl = api === "anthropic-messages" ? "https://api.openkodo.dev" : "https://api.openkodo.dev/v1";
+		assert.deepEqual(models.map((model) => model.baseUrl), VENDORED_IDS.map(() => expectedBaseUrl), api);
+	}
+});
+
+test("routing survives an offline restore of the persisted catalog", async () => {
+	const { persisted } = await vendoredProvider();
+	assert.equal(persisted.models.length, VENDORED_IDS.length);
+	assert.deepEqual(persisted.models.map((model) => model.api), VENDORED_IDS.map(() => "openai-completions"));
+	assert.deepEqual(persisted.models.map((model) => model.openKodoVendor), ["anthropic", "openai", "deepseek", "other"]);
+
+	const offline = createOpenKodoProvider({ fetch: async () => { throw new Error("offline"); } });
+	await offline.refreshModels(refreshContext({ stored: persisted, allowNetwork: false }));
+	assert.deepEqual(
+		offline.getModels().map((model) => model.api),
+		["anthropic-messages", "openai-responses", "openai-completions", "openai-completions"],
+	);
+
+	const overridden = createOpenKodoProvider({
+		api: "openai-completions",
+		fetch: async () => { throw new Error("offline"); },
+	});
+	await overridden.refreshModels(refreshContext({ stored: persisted, allowNetwork: false }));
+	assert.deepEqual(overridden.getModels().map((model) => model.api), VENDORED_IDS.map(() => "openai-completions"));
+});
+
+test("a catalog cached before vendors were recorded restores as Chat Completions", async () => {
+	const legacyModel = (id, baseUrl = "https://api.openkodo.dev/v1") => ({
+		type: "chat",
+		id,
+		name: id,
+		api: "openai-completions",
+		provider: "openkodo",
+		baseUrl,
+		reasoning: true,
+		thinkingLevelMap: { off: null, low: "low" },
+		input: ["text"],
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+		contextWindow: 128_000,
+		maxTokens: 16_384,
+		compat: { supportsDeveloperRole: false, maxTokensField: "max_tokens" },
+	});
+	const stored = { models: [legacyModel("claude-legacy"), legacyModel("gpt-legacy")], checkedAt: 1 };
+	const provider = createOpenKodoProvider({ fetch: async () => { throw new Error("offline"); } });
+	await provider.refreshModels(refreshContext({ stored, allowNetwork: false }));
+	assert.deepEqual(provider.getModels(), [legacyModel("claude-legacy"), legacyModel("gpt-legacy")]);
+	assert.deepEqual(provider.getModels().map((model) => model.api), ["openai-completions", "openai-completions"]);
+
+	const overridden = createOpenKodoProvider({ api: "anthropic-messages" });
+	await overridden.refreshModels(refreshContext({ stored, allowNetwork: false }));
+	assert.equal(overridden.getModels()[0].api, "anthropic-messages");
+	assert.equal(overridden.getModels()[0].baseUrl, "https://api.openkodo.dev");
+});
+
+test("vendor routing sends each model to its own endpoint", async () => {
+	const { provider } = await vendoredProvider();
+	const byId = new Map(provider.getModels().map((model) => [model.id, model]));
+	const requests = [];
+	const fetchImplementation = async (url, init) => {
+		requests.push({ url: new URL(String(url)), headers: new Headers(init.headers), body: JSON.parse(init.body) });
+		return jsonResponse({ error: { message: "mock unavailable" } }, 400);
+	};
+	for (const id of ["claude-x", "gpt-x", "deepseek-x"]) {
+		const result = await provider.streamSimple(byId.get(id), {
+			messages: [{ role: "user", content: "Say hello", timestamp: 1 }],
+		}, { apiKey: KEY, maxTokens: 128, fetch: fetchImplementation }).result();
+		assert.equal(result.stopReason, "error");
+	}
+	assert.deepEqual(requests.map((request) => request.url.pathname), ["/v1/messages", "/v1/responses", "/v1/chat/completions"]);
+	assert.equal(requests[0].headers.get("x-api-key"), KEY);
+	assert.equal(requests[0].headers.get("authorization"), null);
+	assert.equal(requests[1].headers.get("authorization"), `Bearer ${KEY}`);
+	assert.deepEqual(requests.map((request) => request.body.model), ["claude-x", "gpt-x", "deepseek-x"]);
+	assert.equal(requests[2].body.max_tokens, 128);
+});
+
+test("the extension defaults to vendor routing and OPENKODO_API overrides it", async () => {
+	const { account, public: publicResult } = vendoredCatalogs();
+	const { fetchImplementation } = catalogFetch(account, publicResult);
+	const previous = process.env.OPENKODO_API;
+	delete process.env.OPENKODO_API;
+	try {
+		let registered;
+		await openKodoExtension(
+			{ registerProvider: (provider) => { registered = provider; } },
+			{ fetch: fetchImplementation, readStoredCredential: () => undefined },
+		);
+		assert.deepEqual(
+			registered.getModels().map((model) => model.api),
+			["anthropic-messages", "openai-responses", "openai-completions", "openai-completions"],
+		);
+
+		process.env.OPENKODO_API = "openai-completions";
+		let overridden;
+		await openKodoExtension(
+			{ registerProvider: (provider) => { overridden = provider; } },
+			{ fetch: fetchImplementation, readStoredCredential: () => undefined },
+		);
+		assert.deepEqual(overridden.getModels().map((model) => model.api), VENDORED_IDS.map(() => "openai-completions"));
+	} finally {
+		if (previous === undefined) delete process.env.OPENKODO_API;
+		else process.env.OPENKODO_API = previous;
+	}
 });
 
 test("built-in streaming reconstructs tool calls", async () => {

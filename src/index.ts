@@ -1,16 +1,22 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import type { Credential, Model } from "@earendil-works/pi-ai";
+import type { Credential } from "@earendil-works/pi-ai";
 import {
 	fetchOpenKodoModels,
+	type OpenKodoCatalogModel,
 	OPENKODO_PROVIDER_ID,
 	OPENKODO_REQUEST_TIMEOUT_MS,
 	resolveInitialCredential,
 } from "./openkodo.ts";
-import { createOpenKodoProvider, type OpenKodoProviderOptions } from "./provider.ts";
+import { createOpenKodoProvider, type OpenKodoProviderOptions, resolveOpenKodoApi } from "./provider.ts";
 
-export { createOpenKodoProvider } from "./provider.ts";
+export { createOpenKodoProvider, apiForVendor, OPENKODO_AUTO_API, resolveOpenKodoApi } from "./provider.ts";
 export { fetchOpenKodoModels, resolveInitialCredential, validateOpenKodoApiKey } from "./openkodo.ts";
-export type { OpenKodoProviderOptions } from "./provider.ts";
+export type {
+	OpenKodoApi,
+	OpenKodoApiSelection,
+	OpenKodoProviderOptions,
+} from "./provider.ts";
+export type { OpenKodoCatalogModel } from "./openkodo.ts";
 
 export type StoredCredentialReader = (
 	providerId: string,
@@ -44,7 +50,8 @@ export default async function openKodoExtension(
 	options: OpenKodoExtensionOptions = {},
 ): Promise<void> {
 	const { readStoredCredential, ...providerOptions } = options;
-	let initialModels: Model<"openai-completions">[] = [...(options.initialModels ?? [])];
+	const api = options.api ?? resolveOpenKodoApi(process.env.OPENKODO_API);
+	let initialModels: OpenKodoCatalogModel[] = [...(options.initialModels ?? [])];
 	if (options.initialModels === undefined && process.env.PI_OFFLINE === undefined) {
 		const stored = await storedCredential(readStoredCredential ?? readHostStoredCredential);
 		try {
@@ -60,5 +67,5 @@ export default async function openKodoExtension(
 			// the last persisted catalog and can refresh it from the model selector.
 		}
 	}
-	pi.registerProvider(createOpenKodoProvider({ ...providerOptions, initialModels }));
+	pi.registerProvider(createOpenKodoProvider({ ...providerOptions, api, initialModels }));
 }
