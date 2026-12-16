@@ -62,7 +62,7 @@ function messagesBaseUrl(baseUrl: string): string {
 
 function withApi(model: OpenKodoCatalogModel, api: OpenKodoApi): Model<OpenKodoApi> {
 	if (api === "openai-completions") return model;
-	const { compat: _compat, thinkingLevelMap: _thinkingLevelMap, ...metadata } = model;
+	const { compat: _compat, ...metadata } = model;
 	if (api === "openai-responses") {
 		return { ...metadata, api, compat: { supportsDeveloperRole: false } };
 	}

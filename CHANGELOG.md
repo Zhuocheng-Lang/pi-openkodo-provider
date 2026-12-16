@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.2.1] - 2026-12-16
+
+### Fixed
+
+- Preserve the public catalog's per-model `thinkingLevelMap` when routing models to Responses or Anthropic Messages. Pi now exposes the reasoning efforts OpenKodo declares for each model instead of falling back to its default set, including after offline catalog restoration.
+
+### Tests
+
+- Verify final supported thinking levels with Pi's `getSupportedThinkingLevels()` for both native protocols and offline catalog recovery.
+- Add an offline Responses regression test for stable `prompt_cache_key` values across turns, append-only input prefixes, and omission of the cache key with `cacheRetention: "none"`.
+
 ## [0.2.0] - 2026-12-08
 
 ### Added

@@ -128,7 +128,7 @@ DeepSeek 和 GLM 默认可能开启思考。扩展根据账户目录声明的 `r
 OPENKODO_API=openai-completions pi --model openkodo/gpt-6.2-sol
 ```
 
-Messages 的 base URL 不含 `/v1`，扩展在需要时去掉结尾的 `/v1`；Chat Completions 和 Responses 保留 `/v1`。协议选择不改变模型 ID、密钥或目录端点。Responses 和 Messages 使用 Pi 各自的思考控制，不沿用 Chat Completions 的 `compat` 和 `thinkingLevelMap`。
+Messages 的 base URL 不含 `/v1`，扩展在需要时去掉结尾的 `/v1`；Chat Completions 和 Responses 保留 `/v1`。协议选择不改变模型 ID、密钥或目录端点。三种协议都保留 OpenKodo 目录声明的思考档位。Responses 和 Messages 使用各自的协议参数，不沿用 Chat Completions 的 `compat`。
 
 厂商未知时使用 Chat Completions：
 

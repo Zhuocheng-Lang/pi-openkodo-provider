@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { getSupportedThinkingLevels } from "@earendil-works/pi-ai";
 import test from "node:test";
 
 import openKodoExtension, {
@@ -87,7 +88,7 @@ function vendoredCatalogs() {
 				name: id,
 				architecture: { output_modalities: ["text"] },
 				supported_parameters: ["tools", "reasoning_effort"],
-				reasoning_efforts: ["low", "high"],
+				reasoning_efforts: id === "gpt-x" ? ["low", "medium", "high", "xhigh", "max"] : ["low", "medium", "high"],
 			})),
 		},
 		public: {
@@ -539,7 +540,7 @@ for (const [api, path, inputField, maxField] of [
 		assert.deepEqual(model, provider.getModels()[0]);
 		assert.equal(model.id, MODEL_ID);
 		assert.equal(model.api, api);
-		assert.equal(model.thinkingLevelMap, undefined);
+		assert.deepEqual(model.thinkingLevelMap, stored.models[0].thinkingLevelMap);
 		let request;
 		const result = await offline.streamSimple(model, {
 			messages: [{ role: "user", content: "Say hello", timestamp: 1 }],
@@ -616,11 +617,11 @@ test("default routing follows each model's catalog vendor", async () => {
 	assert.equal(byId.get("claude-x").api, "anthropic-messages");
 	assert.equal(byId.get("claude-x").baseUrl, "https://api.openkodo.dev");
 	assert.equal(byId.get("claude-x").compat, undefined);
-	assert.equal(byId.get("claude-x").thinkingLevelMap, undefined);
+	assert.deepEqual(getSupportedThinkingLevels(byId.get("claude-x")), ["low", "medium", "high"]);
 	assert.equal(byId.get("gpt-x").api, "openai-responses");
 	assert.equal(byId.get("gpt-x").baseUrl, "https://api.openkodo.dev/v1");
 	assert.equal(byId.get("gpt-x").compat.supportsDeveloperRole, false);
-	assert.equal(byId.get("gpt-x").thinkingLevelMap, undefined);
+	assert.deepEqual(getSupportedThinkingLevels(byId.get("gpt-x")), ["low", "medium", "high", "xhigh", "max"]);
 	assert.equal(byId.get("deepseek-x").api, "openai-completions");
 	assert.equal(byId.get("deepseek-x").baseUrl, "https://api.openkodo.dev/v1");
 	assert.equal(byId.get("deepseek-x").compat.maxTokensField, "max_tokens");
@@ -684,6 +685,39 @@ test("a catalog cached before vendors were recorded restores as Chat Completions
 	await overridden.refreshModels(refreshContext({ stored, allowNetwork: false }));
 	assert.equal(overridden.getModels()[0].api, "anthropic-messages");
 	assert.equal(overridden.getModels()[0].baseUrl, "https://api.openkodo.dev");
+});
+
+test("Responses keeps the session cache key and prior input across turns and respects opt-out", async () => {
+	const { provider } = await vendoredProvider();
+	const model = provider.getModels().find((entry) => entry.id === "gpt-x");
+	const sessionId = "cache-test-session";
+	const messages = [
+		{ role: "system", content: "Stable instructions", timestamp: 1 },
+		{ role: "user", content: "First question", timestamp: 2 },
+	];
+	const requests = [];
+	const send = (cacheRetention) => provider.streamSimple(model, { messages }, {
+		apiKey: KEY,
+		sessionId,
+		cacheRetention,
+		fetch: async (_url, init) => {
+			requests.push(JSON.parse(init.body));
+			return jsonResponse({ error: { message: "mock unavailable" } }, 400);
+		},
+	}).result();
+
+	await send("short");
+	messages.push({ role: "user", content: "Follow-up", timestamp: 3 });
+	await send("short");
+	await send("none");
+
+	const [first, next, disabled] = requests;
+	assert.equal(first.prompt_cache_key, sessionId);
+	assert.equal(next.prompt_cache_key, sessionId);
+	assert.equal(first.input.length, 2);
+	assert.equal(next.input.length, 3);
+	assert.deepEqual(next.input.slice(0, first.input.length), first.input);
+	assert.equal(Object.hasOwn(disabled, "prompt_cache_key"), false);
 });
 
 test("vendor routing sends each model to its own endpoint", async () => {
